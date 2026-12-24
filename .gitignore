@@ -1,0 +1,6 @@
+# Lozinke za bazu ne idu na Git
+.env
+
+__pycache__/
+*.pyc
+*.tar

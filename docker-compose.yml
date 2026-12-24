@@ -1,0 +1,251 @@
+# Arhitektura projekta: cene goriva i saobraćaj u Francuskoj
+# Pokretanje: docker compose up -d --build
+name: gorivo
+
+x-hadoop: &hadoop
+  image: gorivo-hadoop
+  build: ./hadoop
+  networks: [gorivo]
+
+x-spark: &spark
+  image: gorivo-spark
+  build: ./spark
+  networks: [gorivo]
+
+networks:
+  gorivo:
+
+volumes:
+  hdfs_namenode:
+  hdfs_datanode:
+  kafka_data:
+  postgres_data:
+  airflow_logs:
+
+services:
+  # ---------- Jezero podataka ----------
+  namenode:
+    <<: *hadoop
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      ENSURE_NAMENODE_DIR: /hadoop/dfs/name/current
+      HDFS_NAMENODE_OPTS: -Xmx384m
+    ports: ["127.0.0.1:9870:9870"]
+    volumes: [hdfs_namenode:/hadoop/dfs/name]
+    mem_limit: 640m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9870/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  datanode:
+    <<: *hadoop
+    hostname: datanode
+    command: ["hdfs", "datanode"]
+    environment:
+      HDFS_DATANODE_OPTS: -Xmx256m
+    volumes: [hdfs_datanode:/hadoop/dfs/data]
+    mem_limit: 512m
+    depends_on:
+      namenode: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9864/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # Jednokratno pravi tri zone jezera podataka, pa se gasi
+  hdfs-init:
+    <<: *hadoop
+    command: ["bash", "/init/zone.sh"]
+    environment:
+      HADOOP_CLIENT_OPTS: -Xmx128m
+    volumes: [./hadoop/init:/init:ro]
+    depends_on:
+      datanode: {condition: service_healthy}
+
+  # ---------- Obrada: paketna i u realnom vremenu ----------
+  spark-master:
+    <<: *spark
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+    ports: ["127.0.0.1:8000:8080"]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  spark-worker:
+    <<: *spark
+    hostname: spark-worker
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+      SPARK_WORKER_CORES: 4
+      SPARK_WORKER_MEMORY: 1536m
+    ports: ["127.0.0.1:8001:8081"]
+    mem_limit: 2g
+    depends_on:
+      spark-master: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # Obrada toka (T0 i S1-S5) radi bez prestanka, zato je pokreće Docker, a ne Airflow
+  spark-stream:
+    <<: *spark
+    hostname: spark-stream
+    command: ["python3", "-u", "/app/tok_podataka.py"]
+    volumes: [./spark/tok:/app:ro]
+    restart: unless-stopped
+    mem_limit: 1g
+    depends_on:
+      spark-worker: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+      hdfs-init: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+
+  # ---------- Prijem toka podataka ----------
+  kafka:
+    image: apache/kafka:4.1.1
+    hostname: kafka
+    networks: [gorivo]
+    volumes: [kafka_data:/var/lib/kafka/data]
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Jedan XML sa svim merenjima ima oko 1,1 MB, a podrazumevana granica je oko 1 MB
+      KAFKA_MESSAGE_MAX_BYTES: 5242880
+      KAFKA_REPLICA_FETCH_MAX_BYTES: 5242880
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # Jednokratno pravi teme u Kafki, pa se gasi
+  kafka-init:
+    image: apache/kafka:4.1.1
+    networks: [gorivo]
+    command: ["sh", "/init/teme.sh"]
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    volumes: [./kafka:/init:ro]
+    depends_on:
+      kafka: {condition: service_healthy}
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    networks: [gorivo]
+    environment:
+      JAVA_OPTS: -Xmx192m
+      KAFKA_CLUSTERS_0_NAME: gorivo
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports: ["127.0.0.1:8092:8080"]
+    mem_limit: 448m
+    depends_on:
+      kafka: {condition: service_healthy}
+
+  # Prikuplja saobraćaj i trenutne cene i šalje ih u Kafku (slanje se uvodi u KT3)
+  producer:
+    image: gorivo-producer
+    build: ./producer
+    networks: [gorivo]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+    mem_limit: 128m
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+
+  # ---------- Baza za rezultate i prikaz ----------
+  postgres:
+    image: postgres:17.7
+    hostname: postgres
+    networks: [gorivo]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: gorivo
+    ports: ["127.0.0.1:5433:5432"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U ${POSTGRES_USER} -d gorivo"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  metabase:
+    image: metabase/metabase:v0.65.2.2
+    networks: [gorivo]
+    environment:
+      JAVA_OPTS: -Xmx768m
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: postgres
+      MB_DB_PORT: 5432
+      MB_DB_DBNAME: metabase
+      MB_DB_USER: ${POSTGRES_USER}
+      MB_DB_PASS: ${POSTGRES_PASSWORD}
+    ports: ["127.0.0.1:3000:3000"]
+    mem_limit: 1500m
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
+  # ---------- Orkestracija ----------
+  airflow:
+    image: gorivo-airflow
+    build: ./airflow
+    hostname: airflow
+    networks: [gorivo]
+    command: ["standalone"]
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: 2
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      AIRFLOW__API__WORKERS: 1
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+      AIRFLOW_CONN_SPARK: spark://spark-master:7077
+      AIRFLOW_CONN_REZULTATI: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/gorivo
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow_logs:/opt/airflow/logs
+    mem_limit: 2g
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/api/v2/monitor/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
